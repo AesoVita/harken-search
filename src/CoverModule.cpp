@@ -1,5 +1,4 @@
 #include "CoverModule.h"
-#include "CoverIdentityRefreshState.h"
 #include "PathUtils.h"          // Canonical cover-key paths.
 #include "ExternalLibraryCover.h"
 #include "AppState.h"          // Application settings and database state.
@@ -20,6 +19,7 @@
 
 #ifdef __APPLE__
 #include <OpenGL/gl.h>
+#include "sqlite3.h"
 #else
 #ifdef _WIN32
 #ifndef WINGDIAPI
@@ -200,13 +200,14 @@ struct AsyncLoadTask {
     bool highPriority = false; // Needed by the current viewport.
     /// 入队时的视口代际；落后于 g_asyncGeneration 的任务视为僵尸，解码前丢弃
     uint64_t generation = 0;
-    bool discoverIdentity = false;
-    uint64_t identityTicket = 0;
+    bool resolveEmbeddedIdentity = false;
 };
+
+static bool ReadEmbeddedCoverArt(const std::string& filePathUtf8, AlbumArt& art);
+static void ResolveEmbeddedIdentityTask(const AsyncLoadTask& task, Database* database);
 
 static std::mutex g_asyncMutex;
 static std::deque<AsyncLoadTask> g_asyncQueue;
-static size_t g_identityDiscoveryRunning = 0; // guarded by g_asyncMutex
 /// 列表快速滚动 / 换搜索批次时递增；用于丢弃过时异步解码任务
 static std::atomic<uint64_t> g_asyncGeneration{0};
 static std::unordered_set<std::string> g_asyncPendingKeys;
@@ -416,16 +417,22 @@ static bool FindFolderCoverImagePathFast(const std::string& folderPathUtf8, std:
     return false;
 }
 
-static void ResolveEmbeddedIdentityTask(Database* db, const AsyncLoadTask& task);
+static bool OpenCoverWorkerDatabase(Database& localDb) {
+    if (!s_database || s_database->getMainDbPath().empty()) return false;
+#ifdef __APPLE__
+    if (!s_database->isOpen()) return false;
+    if (sqlite3_db_readonly(s_database->db(), "main") != 0) {
+        return localDb.openReadOnly(s_database->getMainDbPath());
+    }
+#endif
+    return localDb.open(s_database->getMainDbPath());
+}
 
 static void AsyncLoaderThread() {
     Platform::InitThreadCom();
     Platform::SetThreadBackgroundPriority();
     Database localDb;
-    bool dbOpened = false;
-    if (s_database && !s_database->getMainDbPath().empty()) {
-        dbOpened = localDb.open(s_database->getMainDbPath());
-    }
+    const bool dbOpened = OpenCoverWorkerDatabase(localDb);
     Database* dbPtr = dbOpened ? &localDb : nullptr;
 
     while (g_asyncThreadRunning) {
@@ -436,23 +443,14 @@ static void AsyncLoaderThread() {
             if (!g_asyncThreadRunning) break;
             task = g_asyncQueue.front();
             g_asyncQueue.pop_front();
-            if (task.discoverIdentity) ++g_identityDiscoveryRunning;
         }
 
         const std::string originalKey = task.key;
 
-        if (task.generation != g_asyncGeneration.load(std::memory_order_relaxed)) {
-            if (task.discoverIdentity) {
-                std::lock_guard<std::mutex> lk(g_asyncMutex);
-                --g_identityDiscoveryRunning;
-            }
-            continue;
-        }
+        if (task.generation != g_asyncGeneration.load(std::memory_order_relaxed)) continue;
 
-        if (task.discoverIdentity) {
-            ResolveEmbeddedIdentityTask(dbPtr, task);
-            std::lock_guard<std::mutex> lk(g_asyncMutex);
-            --g_identityDiscoveryRunning;
+        if (task.resolveEmbeddedIdentity) {
+            ResolveEmbeddedIdentityTask(task, dbPtr);
             continue;
         }
 
@@ -471,7 +469,7 @@ static void AsyncLoaderThread() {
                 if (candidatePathUtf8.empty()) return false;
 
                 AlbumArt art;
-                if (!MetadataReader::readAlbumArt(candidatePathUtf8, art) || !art.hasData()) {
+                if (!ReadEmbeddedCoverArt(candidatePathUtf8, art)) {
                     return false;
                 }
 
@@ -510,18 +508,6 @@ static void AsyncLoaderThread() {
             if (!success) {
                 if (tryDecodeEmbeddedArt(task.path)) {
                     success = true;
-                }
-            }
-
-            if (!success) {
-                AlbumArt art;
-                if (MetadataReader::readAlbumArt(task.path, art) && art.hasData()) {
-                            if (DecodeImageFromMemory(art.data.data(), art.data.size(), pixels, w, h)) {
-                        // 动态缩略图尺寸
-                        int thumbSize = g_appState ? g_appState->settings.thumbnailMaxResolution : 256;
-                        DownscaleRgbaToMaxDim(pixels, w, h, thumbSize);
-                        success = true;
-                    }
                 }
             }
 
@@ -712,7 +698,7 @@ static std::unordered_map<std::string, std::string> g_folderCoverIdentityKeyCach
 static std::unordered_map<std::string, TextureEntry> g_embeddedCoverCache;
 static std::unordered_map<std::string, std::string> g_fileEmbeddedKeyCache;
 static std::unordered_map<std::string, int64_t> g_fileEmbeddedKeyMtimeCache;
-static aura::cover::IdentityRefreshState g_identityRefresh;
+static std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_embeddedIdentityCheckedAt;
 static std::unordered_map<std::string, std::string> g_fileFolderKeyCache;          // filePath -> coverKey(identity)
 static std::unordered_map<std::string, int64_t> g_fileFolderCoverSrcMtimeCache;
 static std::unordered_map<std::string, TextureEntry> g_folderCoverKeyCache;        // coverKey(identity) -> texture
@@ -783,7 +769,7 @@ static void TrimStringCachesIfNeeded() {
     if (g_fileEmbeddedKeyCache.size() > kMaxStringCache || total > kMaxTotalStringEntries) {
         g_fileEmbeddedKeyCache.clear();
         g_fileEmbeddedKeyMtimeCache.clear();
-        g_identityRefresh.clear();
+        g_embeddedIdentityCheckedAt.clear();
         g_fileFolderKeyCache.clear();
         g_fileFolderCoverSrcMtimeCache.clear();
         // 保留 kNoCoverMarker（负缓存）条目，避免重新探测已知无封面的文件夹（特别是 USB 驱动器慢 IO）。
@@ -1031,157 +1017,158 @@ static bool StartsWith(const std::string& s, const char* prefix) {
 
 // CoverKey updates
 static std::mutex g_keyUpdatesMutex;
-static std::deque<CoverKeyCacheUpdate> g_keyUpdates;
-static std::unordered_set<std::string> g_keyUpdatesQueuedPaths;
+static std::list<CoverKeyCacheUpdate> g_keyUpdates;
+static std::unordered_map<std::string, std::list<CoverKeyCacheUpdate>::iterator> g_keyUpdatesQueuedPaths;
 
 static void EnqueueKeyUpdate(const CoverKeyCacheUpdate& u) {
     if (u.filePathUtf8.empty()) return;
     if (!u.updateEmbedded && !u.updateFolder) return;
     std::lock_guard<std::mutex> lk(g_keyUpdatesMutex);
-    if (g_keyUpdatesQueuedPaths.find(u.filePathUtf8) != g_keyUpdatesQueuedPaths.end()) return;
-    g_keyUpdatesQueuedPaths.insert(u.filePathUtf8);
-    g_keyUpdates.push_back(u);
+    const auto existing = g_keyUpdatesQueuedPaths.find(u.filePathUtf8);
+    if (existing == g_keyUpdatesQueuedPaths.end()) {
+        g_keyUpdatesQueuedPaths.emplace(u.filePathUtf8, g_keyUpdates.insert(g_keyUpdates.end(), u));
+        return;
+    }
+    auto& pending = *existing->second;
+    if (u.updateEmbedded) {
+        pending.updateEmbedded = true;
+        pending.embeddedCoverKey = u.embeddedCoverKey;
+        pending.embeddedCoverKeyMtime = u.embeddedCoverKeyMtime;
+    }
+    if (u.updateFolder) {
+        pending.updateFolder = true;
+        pending.folderCoverKey = u.folderCoverKey;
+        pending.folderCoverSrcPathUtf8 = u.folderCoverSrcPathUtf8;
+        pending.folderCoverSrcMtime = u.folderCoverSrcMtime;
+    }
 }
 
-// dbPtr: 调用方传入的数据库连接；后台线程传本地连接，主线程传 s_database，避免共享句柄锁争用
+static bool ReadEmbeddedCoverArt(const std::string& filePathUtf8, AlbumArt& art) {
+    if (MetadataReader::readAlbumArt(filePathUtf8, art) && art.hasData()) return true;
+    try {
+        const fs::path audioPath(Utf8ToWide(filePathUtf8));
+        const std::wstring stem = audioPath.stem().wstring();
+        const fs::path parent = audioPath.parent_path();
+        if (parent.empty() || stem.empty()) return false;
+        for (const std::wstring ext : { L".jpg", L".png", L".jpeg" }) {
+            const std::string imagePath = PathToUtf8(parent / (stem + ext));
+            if (!Platform::FileSystem::Exists(imagePath)) continue;
+            art.data = Platform::FileSystem::ReadFileBytes(imagePath, 32 * 1024 * 1024);
+            if (!art.data.empty()) {
+                art.mimeType = ext == L".png" ? "image/png" : "image/jpeg";
+                return true;
+            }
+        }
+    } catch (...) {}
+    return false;
+}
+
 static bool ComputeEmbeddedCoverKeyForFile(Database* dbPtr, const std::string& filePathUtf8,
-                                          std::string& outKey,
-                                          const AsyncLoadTask* request = nullptr) {
+                                           std::string& outKey, const uint64_t* generation = nullptr) {
     outKey.clear();
     if (filePathUtf8.empty()) return false;
-    const auto currentRequest = [&] {
-        return !request || (request->generation == g_asyncGeneration.load(std::memory_order_relaxed) &&
-            g_identityRefresh.current(filePathUtf8, request->generation, request->identityTicket));
-    };
+
     std::string cachedKey;
     int64_t cachedMtime = 0;
     {
-        std::lock_guard<std::mutex> lk(g_metaCacheMutex);
-        if (!currentRequest()) return false;
-        const auto it = g_fileEmbeddedKeyCache.find(filePathUtf8);
-        if (it != g_fileEmbeddedKeyCache.end()) cachedKey = it->second;
-        const auto mt = g_fileEmbeddedKeyMtimeCache.find(filePathUtf8);
-        if (mt != g_fileEmbeddedKeyMtimeCache.end()) cachedMtime = mt->second;
+        std::lock_guard<std::mutex> lock(g_metaCacheMutex);
+        const auto key = g_fileEmbeddedKeyCache.find(filePathUtf8);
+        if (key != g_fileEmbeddedKeyCache.end()) cachedKey = key->second;
+        const auto mtime = g_fileEmbeddedKeyMtimeCache.find(filePathUtf8);
+        if (mtime != g_fileEmbeddedKeyMtimeCache.end()) cachedMtime = mtime->second;
     }
-    // This function runs on workers for ordinary preview/prefetch. Stat is
-    // deliberately outside the shared lock, including positive-cache hits.
-    int64_t mtime = 0;
-    const bool haveMtime = TryGetPathMtimeUnixSecondsUtf8(filePathUtf8, mtime);
-    if (!cachedKey.empty() && cachedKey != kNoCoverMarker &&
-        (!haveMtime || (cachedMtime > 0 && cachedMtime == mtime))) {
-        outKey = cachedKey;
+
+    int64_t currentMtime = 0;
+    if (!TryGetPathMtimeUnixSecondsUtf8(filePathUtf8, currentMtime)) currentMtime = 0;
+    if (!cachedKey.empty() && (currentMtime <= 0 || currentMtime == cachedMtime)) {
+        if (cachedKey == kNoCoverMarker) return false;
+        outKey = std::move(cachedKey);
         return true;
     }
-    if (!request && cachedKey == kNoCoverMarker &&
-        (!haveMtime || (cachedMtime > 0 && cachedMtime == mtime))) return false;
-    // Negative entries are re-probed only on the background refresh interval;
-    // a newly added sidecar image need not change the audio file's timestamp.
+
     AlbumArt art;
-    bool hasArt = MetadataReader::readAlbumArt(filePathUtf8, art) && art.hasData();
-
-    if (!hasArt) {
-        try {
-            fs::path p = fs::path(Utf8ToWide(filePathUtf8));
-            std::wstring wStem = p.stem().wstring();
-            fs::path parentDir = p.parent_path();
-
-            if (!parentDir.empty() && !wStem.empty()) {
-                for (const std::wstring ext : { L".jpg", L".png", L".jpeg" }) {
-                    fs::path imgPath = parentDir / (wStem + ext);
-                    const std::string imgPathUtf8 = PathToUtf8(imgPath);
-                    if (Platform::FileSystem::Exists(imgPathUtf8)) {
-                        art.data = Platform::FileSystem::ReadFileBytes(
-                            imgPathUtf8, 32 * 1024 * 1024);
-                        if (!art.data.empty()) {
-                            art.mimeType = (ext == L".png") ? "image/png" : "image/jpeg";
-                            hasArt = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        } catch (...) {}
-    }
-
-
-    if (hasArt) {
-        const uint64_t hash = (uint64_t)XXH3_64bits(art.data.data(), art.data.size());
+    if (ReadEmbeddedCoverArt(filePathUtf8, art)) {
+        const uint64_t hash = XXH3_64bits(art.data.data(), art.data.size());
         outKey = CanonicalCoverKey(std::string("E|") + Hex64(hash) + "|" +
-                                  std::to_string(art.data.size()) + "|" + art.mimeType);
+                                   std::to_string(art.data.size()) + "|" + art.mimeType);
     }
-    // Capture mtime before the read: edits during discovery must trigger a
-    // later refresh rather than marking old bytes as the new file version.
-    {
-        std::lock_guard<std::mutex> lk(g_metaCacheMutex);
-        if (!currentRequest()) { outKey.clear(); return false; }
-        g_fileEmbeddedKeyCache[filePathUtf8] = outKey.empty() ? kNoCoverMarker : outKey;
-        if (haveMtime) g_fileEmbeddedKeyMtimeCache[filePathUtf8] = mtime;
-        else g_fileEmbeddedKeyMtimeCache.erase(filePathUtf8);
-        if (haveMtime) {
-            CoverKeyCacheUpdate update;
-            update.filePathUtf8 = filePathUtf8;
-            update.updateEmbedded = true;
-            update.embeddedCoverKey = outKey;
-            update.embeddedCoverKeyMtime = mtime;
-            EnqueueKeyUpdate(update);
-        }
+    if (generation && *generation != g_asyncGeneration.load(std::memory_order_relaxed)) {
+        outKey.clear();
+        return false;
     }
     if (dbPtr && !outKey.empty() && art.data.size() > 16 && !dbPtr->hasCoverThumb(outKey)) {
         std::vector<uint8_t> smallJpeg;
-        std::string smallMime;
-        if (DownscaleForDbStorage(art.data, smallJpeg, smallMime))
-            dbPtr->saveCoverThumb(outKey, smallJpeg, smallMime);
-        else
+        std::string mime;
+        if (DownscaleForDbStorage(art.data, smallJpeg, mime)) {
+            dbPtr->saveCoverThumb(outKey, smallJpeg, mime);
+        } else {
             dbPtr->saveCoverThumb(outKey, art.data, art.mimeType);
+        }
+    }
+
+    std::lock_guard<std::mutex> cacheLock(g_metaCacheMutex);
+    std::unique_lock<std::mutex> requestLock(g_asyncMutex, std::defer_lock);
+    if (generation) {
+        requestLock.lock();
+        if (!g_asyncThreadRunning || *generation != g_asyncGeneration.load(std::memory_order_relaxed)) {
+            outKey.clear();
+            return false;
+        }
+    }
+    g_fileEmbeddedKeyCache[filePathUtf8] = outKey.empty() ? kNoCoverMarker : outKey;
+    if (currentMtime > 0) {
+        g_fileEmbeddedKeyMtimeCache[filePathUtf8] = currentMtime;
+        CoverKeyCacheUpdate update;
+        update.filePathUtf8 = filePathUtf8;
+        update.updateEmbedded = true;
+        update.embeddedCoverKey = outKey;
+        update.embeddedCoverKeyMtime = currentMtime;
+        EnqueueKeyUpdate(update);
+    } else {
+        g_fileEmbeddedKeyMtimeCache.erase(filePathUtf8);
     }
     return !outKey.empty();
 }
 
-static double IdentityRefreshNow() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-static void ResolveEmbeddedIdentityTask(Database* db, const AsyncLoadTask& task) {
-    DiagScopedTimer timer("CoverIdentity", "BackgroundResolve");
-    try {
-        std::string key;
-        ComputeEmbeddedCoverKeyForFile(db, task.path, key, &task);
-    } catch (...) {
-        DIAG_ACTION("CoverIdentity", "BackgroundResolveFailed");
+static void ResolveEmbeddedIdentityTask(const AsyncLoadTask& task, Database* database) {
+    std::string resolvedKey;
+    ComputeEmbeddedCoverKeyForFile(database, task.path, resolvedKey, &task.generation);
+    std::lock_guard<std::mutex> cacheLock(g_metaCacheMutex);
+    std::lock_guard<std::mutex> requestLock(g_asyncMutex);
+    if (!g_asyncThreadRunning || task.generation != g_asyncGeneration.load(std::memory_order_relaxed)) return;
+    if (g_fileEmbeddedKeyCache.count(task.path)) {
+        g_embeddedIdentityCheckedAt[task.path] = std::chrono::steady_clock::now();
     }
-    std::lock_guard<std::mutex> lk(g_metaCacheMutex);
-    g_identityRefresh.finish(task.path, task.generation, task.identityTicket, IdentityRefreshNow());
+    g_asyncPendingKeys.erase(task.key);
 }
 
-// UI entry: memory lookup and bounded queue admission only. An existing
-// texture remains usable while its source identity is checked in the worker.
-static bool RequestEmbeddedCoverIdentity(const std::string& path, std::string& key) {
-    key.clear();
-    if (path.empty()) return false;
-    bool cached = false;
+static bool GetOrRequestEmbeddedIdentity(const std::string& path, std::string& outKey, bool highPriority) {
+    outKey.clear();
+    if (path.empty()) return true;
+    bool known = false;
+    bool needsCheck = true;
     {
-        std::lock_guard<std::mutex> lk(g_metaCacheMutex);
-        const auto it = g_fileEmbeddedKeyCache.find(path);
-        cached = it != g_fileEmbeddedKeyCache.end();
-        if (cached && it->second != kNoCoverMarker) key = it->second;
+        std::lock_guard<std::mutex> lock(g_metaCacheMutex);
+        const auto key = g_fileEmbeddedKeyCache.find(path);
+        known = key != g_fileEmbeddedKeyCache.end();
+        if (known && key->second != kNoCoverMarker) outKey = key->second;
+        const auto lastCheck = g_embeddedIdentityCheckedAt.find(path);
+        needsCheck = !known || lastCheck == g_embeddedIdentityCheckedAt.end() ||
+            std::chrono::steady_clock::now() - lastCheck->second >= std::chrono::seconds(10);
     }
-    if (!StartAsyncLoader()) return !key.empty();
-    // Follow the existing metadata -> queue lock order used by invalidation.
-    std::lock_guard<std::mutex> metaLock(g_metaCacheMutex);
-    std::lock_guard<std::mutex> queueLock(g_asyncMutex);
-    if (g_asyncQueue.size() >= 64) return !key.empty();
-    const auto queuedDiscoveries = std::count_if(g_asyncQueue.begin(), g_asyncQueue.end(),
-        [](const AsyncLoadTask& task) { return task.discoverIdentity; });
-    // Avoid turning a cold library into many competing disk reads. Existing
-    // thumbnail decode workers remain free to service ready identities.
-    if (g_identityDiscoveryRunning + queuedDiscoveries >= 2) return !key.empty();
-    const auto generation = g_asyncGeneration.load(std::memory_order_relaxed);
-    const auto ticket = g_identityRefresh.request(path, generation, IdentityRefreshNow());
-    if (ticket) {
-        g_asyncQueue.push_back({"I|" + path, path, false, 0, false, generation, true, ticket});
-        g_asyncCv.notify_one();
+
+    if (needsCheck && StartAsyncLoader()) {
+        std::lock_guard<std::mutex> lock(g_asyncMutex);
+        const std::string taskKey = "I|" + path;
+        if (g_asyncQueue.size() < kMaxAsyncQueueSize && g_asyncPendingKeys.insert(taskKey).second) {
+            AsyncLoadTask task{taskKey, path, true, 0, highPriority,
+                               g_asyncGeneration.load(std::memory_order_relaxed), true};
+            if (highPriority) g_asyncQueue.push_front(std::move(task));
+            else g_asyncQueue.push_back(std::move(task));
+            g_asyncCv.notify_one();
+        }
     }
-    return !key.empty();
+    return known;
 }
 
 static bool ComputeFolderCoverKeyForFile(const std::string& filePathUtf8, std::string& outKey) {
@@ -1318,10 +1305,7 @@ static void SetWallSnapshotLocked(std::vector<CoverItem>&& items, const CoverWal
 static void JobThreadMain() {
     Platform::InitThreadCom();
     Database localDb;
-    bool dbOpened = false;
-    if (s_database && !s_database->getMainDbPath().empty()) {
-        dbOpened = localDb.open(s_database->getMainDbPath());
-    }
+    const bool dbOpened = OpenCoverWorkerDatabase(localDb);
     Database* dbPtr = dbOpened ? &localDb : nullptr;
 
     while (!g_jobExit.load()) {
@@ -1844,7 +1828,8 @@ bool LoadCurrentFileCoverTexture(const std::string& audioFilePathUtf8,
     if (outCoverFolderUtf8) *outCoverFolderUtf8 = folder;
 
     std::string embKey;
-    if (RequestEmbeddedCoverIdentity(audioFilePathUtf8, embKey) && !embKey.empty()) {
+    if (!GetOrRequestEmbeddedIdentity(audioFilePathUtf8, embKey, true)) return false;
+    if (!embKey.empty()) {
         TextureEntry e;
         // 请求 LOD 2 (512px) 用于右侧详情面板展示；允许失败后重试一次（点进灰色项时能显示封面）
         bool ok = EnsureEmbeddedCoverTextureLoaded(embKey, audioFilePathUtf8, e, 2, true);
@@ -2351,9 +2336,15 @@ bool GetFolderCoverImagePathBackground(const std::string& folderPathUtf8,
     return false;
 }
 
-bool GetEmbeddedCoverTextureByPath(const std::string& audioFilePathUtf8, TextureHandle& outTex) {
+bool GetEmbeddedCoverTextureByPath(const std::string& audioFilePathUtf8, TextureHandle& outTex,
+                                   bool* identityPending) {
+    outTex = TextureHandle();
+    if (identityPending) *identityPending = true;
+    if (IsWaveformForegroundRebuildActive()) return false;
     std::string key;
-    if (!RequestEmbeddedCoverIdentity(audioFilePathUtf8, key) || key.empty()) return false;
+    const bool ready = GetOrRequestEmbeddedIdentity(audioFilePathUtf8, key, false);
+    if (identityPending) *identityPending = !ready;
+    if (!ready || key.empty()) return false;
     return GetEmbeddedCoverTexture(key, audioFilePathUtf8, outTex, 1);
 }
 
@@ -2365,6 +2356,7 @@ void InvalidateCoverForPath(const std::string& filePathUtf8) {
 
 void InvalidateFileCoverCaches(const std::vector<std::string>& filePaths) {
     if (filePaths.empty()) return;
+    InvalidateViewportCoverTasks();
     std::unordered_set<std::string> affectedFolders;
     std::unordered_set<std::string> affectedFolderCoverKeys;
     std::unordered_set<std::string> affectedFolderCoverPaths;
@@ -2388,7 +2380,7 @@ void InvalidateFileCoverCaches(const std::vector<std::string>& filePaths) {
                 g_fileEmbeddedKeyCache.erase(keyIt);
             }
             g_fileEmbeddedKeyMtimeCache.erase(fp);
-            g_identityRefresh.invalidate(fp);
+            g_embeddedIdentityCheckedAt.erase(fp);
 
             auto fkIt = g_fileFolderKeyCache.find(fp);
             if (fkIt != g_fileFolderKeyCache.end()) {
@@ -2654,12 +2646,20 @@ size_t RemoveFailedCoverItems(std::vector<CoverItem>& items) {
 
 void ClearAllCoverCaches() {
     {
+        std::lock_guard<std::mutex> lock(g_asyncMutex);
+        g_asyncGeneration.fetch_add(1, std::memory_order_relaxed);
+        g_asyncPendingKeys.clear();
+        g_asyncFailedKeys.clear();
+        g_asyncQueue.clear();
+        g_asyncCv.notify_all();
+    }
+    {
         std::lock_guard<std::mutex> lk(g_metaCacheMutex);
         g_folderCoverPathCache.clear();
         g_folderCoverIdentityKeyCache.clear();
         g_fileEmbeddedKeyCache.clear();
         g_fileEmbeddedKeyMtimeCache.clear();
-        g_identityRefresh.clear();
+        g_embeddedIdentityCheckedAt.clear();
         g_fileFolderKeyCache.clear();
         g_fileFolderCoverSrcMtimeCache.clear();
     }
@@ -2682,14 +2682,6 @@ void ClearAllCoverCaches() {
         std::lock_guard<std::mutex> lk(g_wallCacheMutex);
         g_wallCache.clear();
         g_wallCacheLru.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_asyncMutex);
-        g_asyncGeneration.fetch_add(1, std::memory_order_relaxed);
-        g_asyncPendingKeys.clear();
-        g_asyncFailedKeys.clear();
-        g_asyncQueue.clear();
-        g_asyncCv.notify_all();
     }
     {
         std::lock_guard<std::mutex> lk(g_uploadMutex);
@@ -2732,13 +2724,14 @@ void PrimeFileCoverKeysFromDb(const std::string& filePathUtf8,
                               const std::string& folderSrcPathUtf8,
                               int64_t folderSrcMtime) {
     if (filePathUtf8.empty()) return;
-    std::lock_guard<std::mutex> cacheLock(g_metaCacheMutex);
+
+    std::lock_guard<std::mutex> lock(g_metaCacheMutex);
 
     // T2.7: embeddedKey (E|...) 与 folderKey (F|...) 都过一次 CanonicalCoverKey,
     // 防止老库的 F|<MixedCase> / 残缺 F|H| 直接污染内存缓存.
     // 失败 (返回空) 视为该 key 无效, 不写入缓存, 等待运行时重新计算.
 
-    if (!embeddedKey.empty()) {
+    if (!embeddedKey.empty() && !g_fileEmbeddedKeyCache.count(filePathUtf8)) {
         std::string canonEmbedded = CanonicalCoverKey(embeddedKey);
         if (!canonEmbedded.empty()) {
             g_fileEmbeddedKeyCache[filePathUtf8] = canonEmbedded;
